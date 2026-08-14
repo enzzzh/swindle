@@ -22,6 +22,8 @@ Swindle is a fork of [dwl](https://codeberg.org/dwl/dwl) that was designed from 
 * xkbcommon
 * wayland-protocols (compile-time only)
 * pkg-config (compile-time only)
+* meson (compile-time only)
+* ninja (compile-time only)
 
 Install these (and their `-devel` versions if your distro has separate
 development packages) and run `make` followed by `doas/sudo make install`, if you wish to install it (installs to /usr/local/bin/ by default). 

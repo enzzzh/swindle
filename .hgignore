@@ -18,3 +18,4 @@ tags
 *.swo
 *~
 include/lua5.4/*
+build/
