@@ -1,6 +1,6 @@
 option(
   'xwayland',
   type: 'boolean',
-  value: true,
+  value: false,
   description: 'Enable XWayland support',
 )
