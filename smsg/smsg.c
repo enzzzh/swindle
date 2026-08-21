@@ -499,7 +499,7 @@ main(int argc, char *argv[])
 	wl_registry_add_listener(registry, &registry_listener, NULL);
 
 	wl_display_dispatch(display);
-	wl_display_roundtrip(display);
+    wl_display_roundtrip(display);
 
 	if (!dwl_ipc_manager && (mode & SET || tflag || lflag || Tflag || Lflag || cflag || vflag || mflag || fflag))
 		die("bad dwl-ipc protocol");
