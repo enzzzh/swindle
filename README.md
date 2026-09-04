@@ -1,6 +1,6 @@
 ## Swindle
 
-
+[![CI](https://scm.hgdump.net/tsukasa/swindle/badges/workflows/ci.yml/badge.svg)](https://scm.hgdump.net/tsukasa/swindle/actions)
 
 > "It's so bad it's not even funny!" -kantiankant, 2026
 
