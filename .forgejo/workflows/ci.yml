@@ -16,7 +16,6 @@ jobs:
             pkgconf \
             wayland \
             wayland-protocols \
-            wayland-scanner \
             wlroots0.20 \
             libxkbcommon \
             libinput \
