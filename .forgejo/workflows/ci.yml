@@ -16,7 +16,7 @@ jobs:
             pkgconf \
             wayland-dev \
             wayland-protocols \
-            wlroots0.18-dev \
+            wlroots0.20-dev \
             libxkbcommon-dev \
             libinput-dev \
             lua5.4-dev \
