@@ -4,23 +4,23 @@ jobs:
   build:
     runs-on: docker
     container:
-      image: archlinux:latest
+      image: alpine:latest
     steps:
       - name: Install build dependencies
         run: |
-          pacman -Syu --noconfirm \
-            base-devel \
+          apk update && apk add --no-cache \
+            build-base \
             git \
             meson \
             ninja \
             pkgconf \
-            wayland \
+            wayland-dev \
             wayland-protocols \
-            wlroots0.20 \
-            libxkbcommon \
-            libinput \
-            lua \
-            xcb-util-wm
+            wlroots0.18-dev \
+            libxkbcommon-dev \
+            libinput-dev \
+            lua5.4-dev \
+            xcb-util-wm-dev
       - name: Checkout
         run: |
           git clone --depth 1 --branch "${GITHUB_REF_NAME}" \
