@@ -5,14 +5,17 @@
 > "It's so bad it's not even funny!" -kantiankant, 2026
 
 
-Swindle is a fork of [dwl](https://codeberg.org/dwl/dwl) that was designed from the start with one goal: to make it feel like the poor man's Hyprland. It has the following:
+Swindle is a fork of [dwl](https://codeberg.org/dwl/dwl) that was designed 
+from the start with one goal: to make it feel like the poor man's Hyprland. 
+It has the following:
 
 * NO cool vfx
 * nearly NO documentation
 * ZERO good original code
 * only ONE tiling layout (dwindle)
  
-> Fun fact: I actually took some parts of [MangoWM](https://github.com/mangowm/mango) (such as the ext-workspaces implementation). hence why the LICENSE.mangowm exists
+> Fun fact: I actually took some parts of [MangoWM](https://github.com/mangowm/mango) (such as the ext-workspaces implementation). hence why the 
+LICENSE.mangowm exists
 
 ## Dependencies
 
@@ -26,7 +29,9 @@ Swindle is a fork of [dwl](https://codeberg.org/dwl/dwl) that was designed from 
 * ninja (compile-time only)
 
 Install these (and their `-devel` versions if your distro has separate
-development packages) and run `meson setup build` followed by `doas/sudo ninja -C build install`, if you wish to install it (installs to /usr/local/bin/ by default). 
+development packages) and run `meson setup build` followed by `doas/sudo 
+ninja -C build install`, if you wish to install it (installs to 
+/usr/local/bin/ by default). 
 
 ## Things that are good to have
 
