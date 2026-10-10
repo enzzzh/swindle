@@ -2,6 +2,7 @@
  * Not as large as the monster 
  * in src/swindle.c
  * but you get the idea */
+#define _XOPEN_SOURCE 700
 
 #include "parser.h"
 
@@ -9,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <errno.h>
+#include <limits.h>
 #include <time.h>
 #include <unistd.h>
 #include <signal.h>
@@ -33,17 +35,6 @@
 extern struct wl_list mons;   
 extern struct wl_list clients; 
 void arrange(void *m);       
-
-/* Internal watcher state */
-
-typedef struct {
-	int                  inotify_fd;
-	int                  watch_fd;
-	char                 path[1024];
-	config_reload_cb     cb;
-	void                *userdata;
-	struct wl_event_source *event_src;
-} WatchState;
 
 /* Helpers */
 
@@ -529,10 +520,124 @@ config_get_path(char *buf, size_t bufsz)
 	return buf;
 }
 
-int
-config_load(const char *path, Config *cfg)
+/* Dependency tracking */
+
+#define CFG_MAX_DEPS 64
+
+typedef struct {
+	char *paths[CFG_MAX_DEPS];
+	int   n;
+} DepList;
+
+static DepList g_deps;
+
+static int
+abs_path(const char *in, char *out, size_t outsz)
+{
+	char cwd[PATH_MAX];
+	int n;
+
+	if (!in || !*in)
+		return 0;
+	if (in[0] == '/')
+		n = snprintf(out, outsz, "%s", in);
+	else {
+		if (!getcwd(cwd, sizeof(cwd)))
+			return 0;
+		n = snprintf(out, outsz, "%s/%s", cwd, in);
+	}
+	return n > 0 && (size_t)n < outsz;
+}
+
+static void
+dep_clear(DepList *d)
+{
+	for (int i = 0; i < d->n; i++)
+		free(d->paths[i]);
+	d->n = 0;
+}
+
+static void
+dep_add(DepList *d, const char *path)
+{
+	char apath[PATH_MAX];
+
+	if (!d || !abs_path(path, apath, sizeof(apath)))
+		return;
+	for (int i = 0; i < d->n; i++)
+		if (!strcmp(d->paths[i], apath))
+			return;
+	if (d->n >= CFG_MAX_DEPS) {
+		fprintf(stderr, "swindle config: too many dependencies, "
+		        "not watching '%s'\n", apath);
+		return;
+	}
+	if ((d->paths[d->n] = strdup(apath)))
+		d->n++;
+}
+
+static int
+l_track(lua_State *L)
+{
+	DepList *d = lua_touserdata(L, lua_upvalueindex(1));
+	if (lua_type(L, 1) == LUA_TSTRING)
+		dep_add(d, lua_tostring(L, 1));
+	return 0;
+}
+
+static const char *tracking_chunk =
+	"local track = ...\n"
+	"local real_dofile, real_loadfile = dofile, loadfile\n"
+	"dofile = function(p, ...) track(p) return real_dofile(p, ...) end\n"
+	"loadfile = function(p, ...) track(p) return real_loadfile(p, ...) end\n"
+	"local real_searcher = package.searchers[2]\n"
+	"package.searchers[2] = function(name)\n"
+	"  local p = package.searchpath(name, package.path)\n"
+	"  if p then track(p) end\n"
+	"  return real_searcher(name)\n"
+	"end\n";
+
+static void
+lua_env_setup(lua_State *L, const char *path, DepList *deps)
+{
+	char dir[PATH_MAX];
+	const char *slash = strrchr(path, '/');
+
+	if (!slash)
+		snprintf(dir, sizeof(dir), ".");
+	else if (slash == path)
+		snprintf(dir, sizeof(dir), "/");
+	else
+		snprintf(dir, sizeof(dir), "%.*s", (int)(slash - path), path);
+
+	lua_getglobal(L, "package");
+	if (lua_istable(L, -1)) {
+		lua_getfield(L, -1, "path");
+		lua_pushfstring(L, "%s/?.lua;%s/?/init.lua;%s", dir, dir,
+		                lua_isstring(L, -1) ? lua_tostring(L, -1) : "");
+		lua_setfield(L, -3, "path");
+		lua_pop(L, 1);
+	}
+	lua_pop(L, 1);
+
+	if (!deps)
+		return;
+
+	if (luaL_loadstring(L, tracking_chunk) != LUA_OK) {
+		lua_log_error(L, "tracking");
+		return;
+	}
+	lua_pushlightuserdata(L, deps);
+	lua_pushcclosure(L, l_track, 1);
+	if (lua_pcall(L, 1, 0, 0) != LUA_OK)
+		lua_log_error(L, "tracking");
+}
+
+static int
+config_load_internal(const char *path, Config *cfg, DepList *deps)
 {
 	memset(cfg, 0, sizeof(*cfg));
+	dep_add(deps, path);
 
 	lua_State *L = luaL_newstate();
 	if (!L) {
@@ -541,6 +646,7 @@ config_load(const char *path, Config *cfg)
 		return -1;
 	}
 	luaL_openlibs(L);
+	lua_env_setup(L, path, deps);
 
 	if (luaL_dofile(L, path) != LUA_OK) {
 		lua_log_error(L, "load");
@@ -580,6 +686,13 @@ config_load(const char *path, Config *cfg)
 
 	lua_close(L);
 	return 0;
+}
+
+int
+config_load(const char *path, Config *cfg)
+{
+	dep_clear(&g_deps);
+	return config_load_internal(path, cfg, &g_deps);
 }
 
 /* Apply functions */
@@ -671,23 +784,127 @@ config_autostart_run(const Config *cfg)
 
 /* inotify watcher */
 
-static int
-watch_dispatch(int fd, uint32_t mask, void *data)
-{
-	WatchState *ws = data;
+#define WATCH_MASK        (IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE)
+#define WATCH_DEBOUNCE_MS 100
+#define WATCH_MAX_TARGETS ((CFG_MAX_DEPS + 1) * 2)
 
-	/* Drain the inotify events */
-	_Alignas(struct inotify_event) char buf[4096];
-	ssize_t len = read(fd, buf, sizeof(buf));
-	if (len < 0) {
-		if (errno != EAGAIN)
-			perror("swindle config: inotify read");
-		return 0;
+typedef struct {
+	char *dir;
+	char *name;
+	int   wd;
+} WatchTarget;
+
+typedef struct WatchState {
+	int                     inotify_fd;
+	char                    path[1024];
+	config_reload_cb        cb;
+	void                   *userdata;
+	struct wl_event_source *event_src;
+	struct wl_event_source *timer;
+	WatchTarget             targets[WATCH_MAX_TARGETS];
+	int                     ntargets;
+	struct WatchState      *next;
+} WatchState;
+
+static WatchState *watches;
+
+static char *
+dup_n(const char *s, size_t n)
+{
+	char *p = malloc(n + 1);
+	if (!p)
+		return NULL;
+	memcpy(p, s, n);
+	p[n] = '\0';
+	return p;
+}
+
+static void
+watch_add_one(WatchState *ws, const char *file)
+{
+	const char *slash = strrchr(file, '/');
+	const char *name;
+	size_t dlen;
+	char *dir, *dname;
+	int wd;
+
+	if (!slash || !slash[1])
+		return;
+	name = slash + 1;
+	dlen = (slash == file) ? 1 : (size_t)(slash - file);
+
+	for (int i = 0; i < ws->ntargets; i++)
+		if (!strcmp(ws->targets[i].name, name)
+				&& strlen(ws->targets[i].dir) == dlen
+				&& !strncmp(ws->targets[i].dir, file, dlen))
+			return;
+	if (ws->ntargets >= WATCH_MAX_TARGETS)
+		return;
+
+	if (!(dir = dup_n(file, dlen)))
+		return;
+	wd = inotify_add_watch(ws->inotify_fd, dir, WATCH_MASK);
+	if (wd < 0) {
+		fprintf(stderr, "swindle config: can't watch '%s': %s\n",
+		        dir, strerror(errno));
+		free(dir);
+		return;
+	}
+	if (!(dname = strdup(name))) {
+		free(dir);
+		return;
 	}
 
-	/* Re-parse */ 
+	ws->targets[ws->ntargets++] = (WatchTarget){ dir, dname, wd };
+}
+
+static void
+watch_add_path(WatchState *ws, const char *file)
+{
+	char apath[PATH_MAX];
+	char *real;
+
+	if (!abs_path(file, apath, sizeof(apath)))
+		return;
+	watch_add_one(ws, apath);
+	if ((real = realpath(apath, NULL))) {
+		if (strcmp(real, apath))
+			watch_add_one(ws, real);
+		free(real);
+	}
+}
+
+static void
+watch_refresh(WatchState *ws)
+{
+	watch_add_path(ws, ws->path);
+	for (int i = 0; i < g_deps.n; i++)
+		watch_add_path(ws, g_deps.paths[i]);
+}
+
+static void
+watch_free(WatchState *ws)
+{
+	if (ws->timer)
+		wl_event_source_remove(ws->timer);
+	if (ws->event_src)
+		wl_event_source_remove(ws->event_src);
+	if (ws->inotify_fd >= 0)
+		close(ws->inotify_fd);
+	for (int i = 0; i < ws->ntargets; i++) {
+		free(ws->targets[i].dir);
+		free(ws->targets[i].name);
+	}
+	free(ws);
+}
+
+static int
+watch_reload(void *data)
+{
+	WatchState *ws = data;
 	Config *fresh = calloc(1, sizeof(Config));
-	if (!fresh) return 0;
+	if (!fresh)
+		return 0;
 
 	if (config_load(ws->path, fresh) == 0) {
 		fprintf(stderr, "swindle config: reloaded '%s'\n", ws->path);
@@ -697,18 +914,54 @@ watch_dispatch(int fd, uint32_t mask, void *data)
 		fprintf(stderr, "swindle config: reload failed, keeping old config. "
 		        "Story of my life.\n");
 	}
-
 	free(fresh);
+	watch_refresh(ws);
+	return 0;
+}
 
-	/*
-	 * Some editors (vim, nano) delete-and-recreate files on save,
-	 * which removes our watch (which is a pain in the ass. 
-	 * Hence, re-add it defensively. It's good for the soul)
-	 */
-	inotify_rm_watch(ws->inotify_fd, ws->watch_fd);
-	ws->watch_fd = inotify_add_watch(ws->inotify_fd, ws->path,
-	                                  IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE);
+static int
+watch_dispatch(int fd, uint32_t mask, void *data)
+{
+	WatchState *ws = data;
+	_Alignas(struct inotify_event) char buf[4096];
+	int relevant = 0;
 
+	for (;;) {
+		ssize_t len = read(fd, buf, sizeof(buf));
+		char *p;
+
+		if (len < 0) {
+			if (errno == EINTR)
+				continue;
+			if (errno != EAGAIN)
+				perror("swindle config: inotify read");
+			break;
+		}
+		if (len == 0)
+			break;
+
+		for (p = buf; p < buf + len; ) {
+			struct inotify_event *ev = (struct inotify_event *)p;
+			p += sizeof(*ev) + ev->len;
+
+			if (ev->mask & IN_Q_OVERFLOW) {
+				relevant = 1; /* lost events; assume the worst */
+				continue;
+			}
+			if ((ev->mask & IN_IGNORED) || !ev->len)
+				continue;
+			for (int i = 0; i < ws->ntargets; i++) {
+				if (ws->targets[i].wd == ev->wd
+						&& !strcmp(ws->targets[i].name, ev->name)) {
+					relevant = 1;
+					break;
+				}
+			}
+		}
+	}
+
+	if (relevant)
+		wl_event_source_timer_update(ws->timer, WATCH_DEBOUNCE_MS);
 	return 0;
 }
 
@@ -717,53 +970,65 @@ config_watch_start(struct wl_event_loop *loop, const char *path,
                    config_reload_cb cb, void *userdata)
 {
 	WatchState *ws = calloc(1, sizeof(*ws));
-	if (!ws) return NULL;
+	if (!ws)
+		return NULL;
+
+	ws->inotify_fd = -1;
+	snprintf(ws->path, sizeof(ws->path), "%s", path);
+	ws->cb       = cb;
+	ws->userdata = userdata;
 
 	ws->inotify_fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
 	if (ws->inotify_fd < 0) {
 		perror("swindle config: inotify_init1");
-		free(ws);
-		return NULL;
+		goto fail;
 	}
 
-	ws->watch_fd = inotify_add_watch(ws->inotify_fd, path,
-	                                  IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE);
-	if (ws->watch_fd < 0) {
-		perror("swindle config: inotify_add_watch");
-		close(ws->inotify_fd);
-		free(ws);
-		return NULL;
+	ws->timer = wl_event_loop_add_timer(loop, watch_reload, ws);
+	if (!ws->timer) {
+		fprintf(stderr, "swindle config: failed to create reload timer. "
+		        "Classic.\n");
+		goto fail;
 	}
 
-	strncpy(ws->path, path, sizeof(ws->path) - 1);
-	ws->cb       = cb;
-	ws->userdata = userdata;
-
-	struct wl_event_source *src = wl_event_loop_add_fd(
-		loop, ws->inotify_fd,
-		WL_EVENT_READABLE,
-		watch_dispatch, ws
-	);
-
-	if (!src) {
+	ws->event_src = wl_event_loop_add_fd(loop, ws->inotify_fd,
+			WL_EVENT_READABLE, watch_dispatch, ws);
+	if (!ws->event_src) {
 		fprintf(stderr, "swindle config: failed to add inotify to event loop. "
 		        "Classic.\n");
-		close(ws->inotify_fd);
-		free(ws);
-		return NULL;
+		goto fail;
 	}
 
-	ws->event_src = src;
-	fprintf(stderr, "swindle config: watching '%s'\n", path);
-	return (struct wl_event_source *)ws;
+	/* g_deps still holds whatever the initial config_load() recorded */
+	watch_refresh(ws);
+	if (ws->ntargets == 0) {
+		fprintf(stderr, "swindle config: nothing could be watched\n");
+		goto fail;
+	}
+
+	ws->next = watches;
+	watches  = ws;
+	fprintf(stderr, "swindle config: watching '%s' (+%d dependencies)\n",
+	        path, g_deps.n > 0 ? g_deps.n - 1 : 0);
+	return ws->event_src;
+
+fail:
+	watch_free(ws);
+	return NULL;
 }
 
 void
 config_watch_stop(struct wl_event_source *src)
 {
-	if (!src) return;
-	WatchState *ws = (WatchState *)src;
-	wl_event_source_remove(ws->event_src);
-	close(ws->inotify_fd); 
-	free(ws);
+	WatchState **pp, *ws;
+
+	if (!src)
+		return;
+	for (pp = &watches; (ws = *pp); pp = &ws->next) {
+		if (ws->event_src == src) {
+			*pp = ws->next;
+			watch_free(ws);
+			return;
+		}
+	}
 }

@@ -17,7 +17,7 @@ add_project_arguments(
   '-Wall',
   '-Wextra',
   '-Wno-unused-parameter',
-  '-Wno-stringop-truncation',
+  '-Wno-format-truncation',
   language: 'c',
 )
 
